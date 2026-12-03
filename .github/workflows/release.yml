@@ -1,0 +1,76 @@
+name: release
+
+# Builds the Windows installer of one tag of the private source repo and publishes it as the
+# release of the same tag in this repo. Started by hand: Actions > release > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the source repo to build, as vX.Y.Z
+        required: true
+        type: string
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The tag must look like vX.Y.Z, got: $TAG" >&2
+            exit 1
+          fi
+
+      # github.token reaches only this repo: the source repo needs the read-only SOURCE_REPO_TOKEN.
+      - uses: actions/checkout@v7
+        with:
+          repository: ckandrinirina/ck-presentation
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: source
+          # The token is for this fetch only: keep it out of .git/config, out of reach of install and build scripts.
+          persist-credentials: false
+
+      # The source declares no packageManager, and the tags built here include ones that predate any.
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      # No CSC_LINK: electron-builder skips signing and builds an unsigned installer.
+      - name: Build the installer
+        working-directory: source
+        run: pnpm run dist:win
+
+      - name: Notes from the changelog
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '$1 == "##" { on = ($2 == v); next } on' source/CHANGELOG.md > release-notes.md 2>/dev/null || true
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "Fandaharana $version" > release-notes.md
+          fi
+
+      # A glob, not the new file name: a tag built before the name was set still produces an installer.
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          body_path: release-notes.md
+          files: source/apps/desktop/release/*.exe
+          fail_on_unmatched_files: true
